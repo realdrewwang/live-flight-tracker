@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Live Flight Tracker — Universal ADS-B</title>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" crossorigin=""></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" integrity="sha512-h9FcoyWjHcOcmEVkxOfTLnmZFWIH0iZhZT1H2TbOq55xssQGEJHEaIm+PgoUaZbRvQTNTluNOEfb1ZRy6D3BOw==" crossorigin="anonymous" referrerpolicy="no-referrer">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" integrity="sha512-puJW3E/qXDqYp9IfhAI54BJEaWIfloJ7JWs7OeD5i6ruC9JZL1gERT1wjtwXFlh7CjE7ZJ+/vcRZRkIYIb6p4g==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
 :root{
   --bg:#0b1120;--panel:#111827;--panel2:#1e293b;--border:#263248;
@@ -285,19 +285,57 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
       <button class="btn" id="btnCopyWorker">Copy Worker Code</button>
     </div>
     <div class="sec-title"><span>Free Cloudflare Worker Snippet (100k req/day)</span></div>
-    <pre id="workerCode">export default {
+    <pre id="workerCode">const ALLOWED_ORIGIN = "https://realdrewwang.github.io";
+const ALLOWED_HOSTS = new Map([
+  ["opendata.adsb.fi", "/api/v2/"],
+  ["api.adsb.lol", "/v2/"]
+]);
+
+function corsHeaders(extra = {}) {
+  return {
+    "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "x-api-key",
+    "Access-Control-Expose-Headers": "Retry-After",
+    "Vary": "Origin",
+    ...extra
+  };
+}
+
+export default {
   async fetch(req) {
-    const u = new URL(req.url).searchParams.get("url");
-    if (!u || !/^https:\/\/(opendata\.adsb\.fi|api\.adsb\.lol)\//.test(u)) {
-      return new Response("Forbidden", { status: 403 });
+    const origin = req.headers.get("Origin");
+    if (origin &amp;&amp; origin !== ALLOWED_ORIGIN) {
+      return new Response("Forbidden origin", { status: 403 });
+    }
+    if (req.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: corsHeaders({ "Access-Control-Max-Age": "86400" })
+      });
+    }
+    if (req.method !== "GET") {
+      return new Response("Method not allowed", { status: 405, headers: corsHeaders() });
+    }
+    const raw = new URL(req.url).searchParams.get("url");
+    let target;
+    try {
+      target = new URL(raw);
+    } catch {
+      return new Response("Bad url", { status: 400, headers: corsHeaders() });
+    }
+    const prefix = ALLOWED_HOSTS.get(target.hostname);
+    if (target.protocol !== "https:" || !prefix || !target.pathname.startsWith(prefix)) {
+      return new Response("Forbidden", { status: 403, headers: corsHeaders() });
     }
     const headers = { "Accept": "application/json" };
     const k = req.headers.get("x-api-key");
-    if (k && u.includes("adsb.lol")) headers["x-api-key"] = k;
-    const r = await fetch(u, { headers });
+    if (k &amp;&amp; target.hostname === "api.adsb.lol") headers["x-api-key"] = k;
+    const r = await fetch(target.toString(), { headers });
     const out = new Response(r.body, r);
-    out.headers.set("Access-Control-Allow-Origin", "*");
-    out.headers.set("Access-Control-Expose-Headers", "Retry-After");
+    for (const [hk, hv] of Object.entries(corsHeaders({ "Cache-Control": "no-store" }))) {
+      out.headers.set(hk, hv);
+    }
     return out;
   }
 };</pre>
@@ -334,15 +372,55 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
   const LS_CFG = "uft_cfg_v1";
   const LS_REC = "uft_recent_v1";
   const LS_TRAIL_PREFIX = "uft_trail_";
+  const LS_LAST_PREFIX = "uft_last_";
   const SEQ_DELAY_MS = 1100;
   const MAX_TRAIL_GAP_MS = 2 * 3600 * 1000;
   const MAX_TRAIL_JUMP_KM = 1500;
   const MAX_TRAIL_PTS = 1500;
+  const MAX_LAST_AC_AGE_MS = 6 * 3600 * 1000;
+  const WORLD_OFFSETS = [-360, 0, 360];
+  const PLANE_COLORS = new Set(["#38bdf8", "#22c55e", "#a78bfa", "#f59e0b"]);
 
   const $ = id => document.getElementById(id);
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
   const toRad = d => d * Math.PI / 180;
   const toDeg = r => r * 180 / Math.PI;
+
+  const cleanCs = s => String(s || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+  const cleanReg = s => String(s || "").trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 12);
+  const cleanHex = s => String(s || "").trim().toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 6);
+  const cleanAptRaw = s => String(s || "").trim().toUpperCase().replace(/[^A-Z0-9.,\-\s]/g, "").slice(0, 24);
+
+  function safeGetJson(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const v = JSON.parse(raw);
+      return v && typeof v === "object" ? v : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function safeSetJson(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+  }
+
+  function sleep(ms, signal) {
+    return new Promise(resolve => {
+      if (signal && signal.aborted) return resolve();
+      const onAbort = () => { clearTimeout(t); resolve(); };
+      const t = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  function getStaleLimitSec() {
+    const iv = Number(cfg.interval);
+    return Math.max(90, (Number.isFinite(iv) && iv > 0 ? iv : 30) * 2);
+  }
 
   function toast(msg) {
     const el = $("toast");
@@ -355,16 +433,21 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
   // State
   let airports = {};       // IATA -> [ICAO, name, lat, lon, tz]
   let icaoIndex = {};      // ICAO -> IATA
-  let cfg = Object.assign({ proxy:"", key:"", interval:30, provider:"adsbfi", useRelays:true, units:"av", theme:"dark" }, JSON.parse(localStorage.getItem(LS_CFG) || "{}"));
+  let cfg = Object.assign(
+    { proxy:"", key:"", interval:30, provider:"adsbfi", useRelays:true, units:"av", theme:"dark" },
+    safeGetJson(LS_CFG, {})
+  );
+  if (![30, 45, 60].includes(Number(cfg.interval))) cfg.interval = 30;
   let target = { cs:"", reg:"", hex:"", from:null, to:null, fromRaw:"", toRaw:"" };
   let lastAc = null;       // last received aircraft object + _ts + _source
   let trail = [];          // [{lat,lon,ts}]
   let trailKey = "";
   let pollTimer = null;
-  let polling = false;
-  let cooldownUntil = 0;
+  let pollEpoch = 0;
+  let activeCtrl = null;
+  const cooldownUntil = { "adsb.fi": 0, "adsb.lol": 0 };
+  const activeTransport = { "adsb.fi": "direct", "adsb.lol": "direct" };
   let hasCenteredOnce = false;
-  let activeTransport = "direct";
 
   // Map setup
   const map = L.map("map", { zoomControl:true, worldCopyJump:true, minZoom:2, maxBounds:[[-85,-360],[85,360]] }).setView([25, 130], 3);
@@ -438,11 +521,13 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
   }
 
   function makePlaneIcon(hdg, color = "#38bdf8") {
+    const safeHdg = Number.isFinite(Number(hdg)) ? Number(hdg) : 0;
+    const safeColor = PLANE_COLORS.has(color) ? color : "#38bdf8";
     return L.divIcon({
       className: "plane-icon",
       iconSize: [28, 28],
       iconAnchor: [14, 14],
-      html: `<svg class="plane-svg" width="26" height="26" viewBox="0 0 24 24" style="transform:rotate(${hdg || 0}deg)"><path fill="${color}" stroke="#0b1120" stroke-width="1" d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/></svg>`
+      html: `<svg class="plane-svg" width="26" height="26" viewBox="0 0 24 24" style="transform:rotate(${safeHdg}deg)"><path fill="${safeColor}" stroke="#0b1120" stroke-width="1" d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/></svg>`
     });
   }
 
@@ -471,53 +556,66 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
 
   // IATA-to-ICAO best-guess hint
   function getCallsignCandidates(raw) {
-    const s = (raw || "").trim().toUpperCase().replace(/\s+/g, "");
-    if (!s) return { list: [], hint: "" };
+    const s = cleanCs(raw);
+    if (!s) return { list: [], hintPair: null };
     // Match 2-char IATA + 1-4 digits (+ optional letter)
     const m = s.match(/^([A-Z0-9]{2})(\d{1,4}[A-Z]?)$/);
     if (m && IATA_ICAO[m[1]] && s.length <= 6) {
       const icao = IATA_ICAO[m[1]] + m[2];
-      return {
-        list: [icao, s],
-        hint: `Best-guess hint: <b>${s} → ${icao}</b>. If no signal appears, add the aircraft's tail number (cargo, codeshares &amp; European alphanumeric ATC callsigns often differ from ticket numbers).`
-      };
+      return { list: [icao, s], hintPair: [s, icao] };
     }
-    return { list: [s], hint: "" };
+    return { list: [s], hintPair: null };
   }
 
   function updateIataHint() {
-    const { hint } = getCallsignCandidates($("inCs").value);
+    const { hintPair } = getCallsignCandidates($("inCs").value);
     const el = $("iataHint");
-    if (hint) { el.innerHTML = hint; el.classList.add("show"); }
-    else { el.classList.remove("show"); }
-  }
-
-  // Breadcrumb persistence (callsign + hex + UTC date)
-  function pruneOldTrails() {
-    const cutoff = Date.now() - 3 * 86400 * 1000;
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(LS_TRAIL_PREFIX)) {
-        try {
-          const arr = JSON.parse(localStorage.getItem(k) || "[]");
-          if (!arr.length || arr[arr.length - 1].ts < cutoff) localStorage.removeItem(k);
-        } catch { localStorage.removeItem(k); }
-      }
+    el.textContent = "";
+    if (hintPair) {
+      el.appendChild(document.createTextNode("Best-guess hint: "));
+      const b = document.createElement("b");
+      b.textContent = `${hintPair[0]} → ${hintPair[1]}`;
+      el.appendChild(b);
+      el.appendChild(document.createTextNode(". If no signal appears, add the aircraft's tail number (cargo, codeshares & European alphanumeric ATC callsigns often differ from ticket numbers)."));
+      el.classList.add("show");
+    } else {
+      el.classList.remove("show");
     }
   }
 
+  // Breadcrumb persistence (callsign + hex; relies on 2h gap / 1500 km jump guards so UTC midnight doesn't wipe trails)
+  function pruneOldStorage() {
+    const cutoff = Date.now() - 3 * 86400 * 1000;
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (k.startsWith(LS_TRAIL_PREFIX)) {
+          const arr = safeGetJson(k, null);
+          if (!Array.isArray(arr) || !arr.length || typeof arr[arr.length - 1].ts !== "number" || arr[arr.length - 1].ts < cutoff) {
+            localStorage.removeItem(k);
+          }
+        } else if (k.startsWith(LS_LAST_PREFIX)) {
+          const obj = safeGetJson(k, null);
+          if (!obj || typeof obj._ts !== "number" || obj._ts < cutoff) {
+            localStorage.removeItem(k);
+          }
+        }
+      }
+    } catch {}
+  }
+
   function makeTrailKey(cs, hex) {
-    const day = new Date().toISOString().slice(0, 10);
-    return `${LS_TRAIL_PREFIX}${(cs || "NONE").trim().toUpperCase()}_${(hex || "NONE").trim().toLowerCase()}_${day}`;
+    return `${LS_TRAIL_PREFIX}${cleanCs(cs) || "NONE"}_${cleanHex(hex) || "NONE"}`;
   }
 
   function loadTrail(key) {
     if (key === trailKey) return;
     trailKey = key;
-    try {
-      const saved = JSON.parse(localStorage.getItem(key) || "[]");
-      trail = Array.isArray(saved) ? saved : [];
-    } catch { trail = []; }
+    const saved = safeGetJson(key, []);
+    trail = Array.isArray(saved)
+      ? saved.filter(p => p && Number.isFinite(p.lat) && Number.isFinite(p.lon) && Number.isFinite(p.ts))
+      : [];
   }
 
   function appendTrailPoint(lat, lon, ts) {
@@ -533,9 +631,58 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     }
     trail.push({ lat, lon, ts });
     if (trail.length > MAX_TRAIL_PTS) trail.shift();
-    if (trailKey) {
-      try { localStorage.setItem(trailKey, JSON.stringify(trail)); } catch {}
+    if (trailKey) safeSetJson(trailKey, trail);
+  }
+
+  // Persist last known aircraft snapshot so dead-zone reloads retain position & trail
+  function getFlightStoreKeys() {
+    const keys = [];
+    if (target.hex) keys.push(`${LS_LAST_PREFIX}hex_${target.hex}`);
+    if (target.cs) keys.push(`${LS_LAST_PREFIX}cs_${target.cs}`);
+    if (target.reg) keys.push(`${LS_LAST_PREFIX}reg_${target.reg}`);
+    return keys;
+  }
+
+  function isValidAc(ac) {
+    return !!(
+      ac && typeof ac === "object" &&
+      Number.isFinite(ac.lat) && ac.lat >= -90 && ac.lat <= 90 &&
+      Number.isFinite(ac.lon) && ac.lon >= -180 && ac.lon <= 180
+    );
+  }
+
+  function saveLastAc(ac) {
+    if (!isValidAc(ac)) return;
+    const slim = {
+      lat: ac.lat, lon: ac.lon, alt_baro: ac.alt_baro, baro_rate: ac.baro_rate,
+      gs: ac.gs, track: ac.track, flight: ac.flight, r: ac.r, t: ac.t, desc: ac.desc,
+      hex: ac.hex, squawk: ac.squawk, seen: ac.seen, seen_pos: ac.seen_pos,
+      _ts: ac._ts, _sig: ac._sig, _source: ac._source, _transport: ac._transport
+    };
+    const keys = new Set(getFlightStoreKeys());
+    const h = cleanHex(ac.hex), c = cleanCs(ac.flight), r = cleanReg(ac.r);
+    if (h) keys.add(`${LS_LAST_PREFIX}hex_${h}`);
+    if (c) keys.add(`${LS_LAST_PREFIX}cs_${c}`);
+    if (r) keys.add(`${LS_LAST_PREFIX}reg_${r}`);
+    keys.forEach(k => safeSetJson(k, slim));
+  }
+
+  function restoreLastAc() {
+    const now = Date.now();
+    const candidates = [...getFlightStoreKeys()];
+    for (const c of getCallsignCandidates(target.cs).list) {
+      candidates.push(`${LS_LAST_PREFIX}cs_${c}`);
     }
+    const seen = new Set();
+    for (const k of candidates) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const ac = safeGetJson(k, null);
+      if (isValidAc(ac) && typeof ac._ts === "number" && (now - ac._ts) <= MAX_LAST_AC_AGE_MS) {
+        return ac;
+      }
+    }
+    return null;
   }
 
   // Rendering
@@ -547,17 +694,25 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     $("rToCode").textContent = t ? t.code : "---";
     $("rToName").textContent = t ? t.name : (target.toRaw ? "Not found" : "Destination");
 
+    const makeTip = txt => { const s = document.createElement("span"); s.textContent = txt; return s; };
     const color = cfg.theme === "dark" ? "#38bdf8" : "#0284c7";
     if (f) {
-      L.circleMarker([f.lat, f.lon], { radius:5, color, fillColor:color, fillOpacity:1 }).bindTooltip(`${f.code} — ${f.name}`).addTo(routeLayer);
+      WORLD_OFFSETS.forEach(off => {
+        L.circleMarker([f.lat, f.lon + off], { radius:5, color, fillColor:color, fillOpacity:1 }).bindTooltip(makeTip(`${f.code} — ${f.name}`)).addTo(routeLayer);
+      });
     }
     if (t) {
-      L.circleMarker([t.lat, t.lon], { radius:5, color:"#22c55e", fillColor:"#22c55e", fillOpacity:1 }).bindTooltip(`${t.code} — ${t.name}`).addTo(routeLayer);
+      WORLD_OFFSETS.forEach(off => {
+        L.circleMarker([t.lat, t.lon + off], { radius:5, color:"#22c55e", fillColor:"#22c55e", fillOpacity:1 }).bindTooltip(makeTip(`${t.code} — ${t.name}`)).addTo(routeLayer);
+      });
     }
     if (f && t) {
       const gc = greatCirclePoints(f.lat, f.lon, t.lat, t.lon, 96);
-      splitAntimeridian(gc).forEach(seg => {
-        L.polyline(seg, { color, weight:2, opacity:0.55, dashArray:"6,6" }).addTo(routeLayer);
+      const segs = splitAntimeridian(gc);
+      WORLD_OFFSETS.forEach(off => {
+        segs.forEach(seg => {
+          L.polyline(seg.map(([la, lo]) => [la, lo + off]), { color, weight:2, opacity:0.55, dashArray:"6,6" }).addTo(routeLayer);
+        });
       });
       const totalKm = haversineKm(f.lat, f.lon, t.lat, t.lon);
       $("rTotalDist").textContent = fmtDist(totalKm);
@@ -570,8 +725,11 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     trailLayer.clearLayers();
     if (trail.length < 2) return;
     const pts = trail.map(p => [p.lat, p.lon]);
-    splitAntimeridian(pts).forEach(seg => {
-      L.polyline(seg, { color:"#38bdf8", weight:3, opacity:0.85 }).addTo(trailLayer);
+    const segs = splitAntimeridian(pts);
+    WORLD_OFFSETS.forEach(off => {
+      segs.forEach(seg => {
+        L.polyline(seg.map(([la, lo]) => [la, lo + off]), { color:"#38bdf8", weight:3, opacity:0.85 }).addTo(trailLayer);
+      });
     });
   }
 
@@ -613,8 +771,8 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     if (distKm > 30) return false;
     const onGround = ac.alt_baro === "ground";
     const lowAlt = typeof ac.alt_baro === "number" && ac.alt_baro <= 3000;
-    const desc = typeof ac.baro_rate === "number" && ac.baro_rate < -200;
-    return onGround || lowAlt || desc;
+    const climbing = typeof ac.baro_rate === "number" && ac.baro_rate > 200;
+    return onGround || (lowAlt && !climbing);
   }
 
   function renderTelemetry(isLive) {
@@ -657,8 +815,9 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
       if (isLive && spdKmh > 0 && ac.alt_baro !== "ground") {
         const remMs = (remKm / spdKmh) * 3600 * 1000;
         const eta = new Date(Date.now() + remMs);
-        const hrs = Math.floor(remMs / 3600000);
-        const mins = Math.round((remMs % 3600000) / 60000);
+        const totalMins = Math.round(remMs / 60000);
+        const hrs = Math.floor(totalMins / 60);
+        const mins = totalMins % 60;
         $("kRemTime").textContent = `${hrs}h ${mins}m`;
         $("kEtaDest").textContent = target.to.tz ? fmtDateTimeTz(eta, target.to.tz) : fmtDateTimeTz(eta, "UTC") + " UTC";
         $("kEtaLocal").textContent = `Local: ${fmtDateTimeTz(eta, null)}`;
@@ -688,22 +847,58 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
   }
 
   function renderExternalLinks(cs, reg, hex) {
-    const c = cs || target.cs, r = reg || target.reg, h = hex || target.hex;
-    const parts = [];
-    if (r) parts.push(`<a class="btn btn-sm" target="_blank" rel="noopener" href="https://www.flightradar24.com/data/aircraft/${encodeURIComponent(r.toLowerCase())}">FR24 (${r})</a>`);
-    if (c) parts.push(`<a class="btn btn-sm" target="_blank" rel="noopener" href="https://www.flightaware.com/live/flight/${encodeURIComponent(c)}">FlightAware (${c})</a>`);
-    if (h) parts.push(`<a class="btn btn-sm" target="_blank" rel="noopener" href="https://globe.adsb.fi/?icao=${encodeURIComponent(h.toLowerCase())}">adsb.fi Map</a>`);
-    else parts.push(`<a class="btn btn-sm" target="_blank" rel="noopener" href="https://globe.adsb.fi/">adsb.fi Map</a>`);
-    $("extLinks").innerHTML = parts.join("");
+    const c = cleanCs(cs || target.cs);
+    const r = cleanReg(reg || target.reg);
+    const h = cleanHex(hex || target.hex);
+    const box = $("extLinks");
+    box.textContent = "";
+    const addLink = (href, label) => {
+      const a = document.createElement("a");
+      a.className = "btn btn-sm";
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.href = href;
+      a.textContent = label;
+      box.appendChild(a);
+    };
+    if (r) addLink(`https://www.flightradar24.com/data/aircraft/${encodeURIComponent(r.toLowerCase())}`, `FR24 (${r})`);
+    if (c) addLink(`https://www.flightaware.com/live/flight/${encodeURIComponent(c)}`, `FlightAware (${c})`);
+    if (h) addLink(`https://globe.adsb.fi/?icao=${encodeURIComponent(h)}`, "adsb.fi Map");
+    else addLink("https://globe.adsb.fi/", "adsb.fi Map");
   }
 
-  // Networking with sequential 1.1s pacing & 429 handling
-  async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = 8000) {
+  // Networking with sequential 1.1s pacing, per-provider cooldowns, and flight-switch cancellation
+  function cancelActivePoll() {
+    pollEpoch++;
+    clearTimeout(pollTimer);
+    if (activeCtrl) {
+      try { activeCtrl.abort(); } catch {}
+      activeCtrl = null;
+    }
+  }
+
+  function getNormalizedProxy() {
+    const raw = String(cfg.proxy || "").trim().replace(/\/+$/, "");
+    if (!raw) return "";
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "https:" || (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1"))) {
+        return u.origin + u.pathname.replace(/\/+$/, "");
+      }
+    } catch {}
+    return "";
+  }
+
+  async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = 8000, parentSignal = null) {
+    if (parentSignal && parentSignal.aborted) return { aborted: true };
     const ctrl = new AbortController();
+    const onParentAbort = () => ctrl.abort();
+    if (parentSignal) parentSignal.addEventListener("abort", onParentAbort, { once: true });
     const t = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, { headers, signal: ctrl.signal, cache: "no-store" });
       clearTimeout(t);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
       if (res.status === 429) {
         const ra = parseInt(res.headers.get("Retry-After") || "60", 10);
         const waitSec = isNaN(ra) ? 60 : Math.min(Math.max(ra, 15), 600);
@@ -714,18 +909,22 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
       return { ok: true, data };
     } catch {
       clearTimeout(t);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+      if (parentSignal && parentSignal.aborted) return { aborted: true };
       return { ok: false, networkErr: true };
     }
   }
 
-  async function fetchUpstream(upstreamUrl) {
+  async function fetchUpstream(providerName, upstreamUrl, signal) {
     const transports = [];
-    const customProxy = (cfg.proxy || "").trim().replace(/\/+$/, "");
+    const customProxy = getNormalizedProxy();
     if (customProxy) {
+      let isAdsbLolHost = false;
+      try { isAdsbLolHost = new URL(upstreamUrl).hostname === "api.adsb.lol"; } catch {}
       transports.push({
         name: "worker",
         url: `${customProxy}/?url=${encodeURIComponent(upstreamUrl)}`,
-        headers: (cfg.key && upstreamUrl.includes("adsb.lol")) ? { "x-api-key": cfg.key.trim() } : {}
+        headers: (cfg.key && isAdsbLolHost) ? { "x-api-key": String(cfg.key).trim() } : {}
       });
     }
     transports.push({ name: "direct", url: upstreamUrl, headers: {} });
@@ -733,18 +932,24 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
       RELAYS.forEach((fn, i) => transports.push({ name: `relay${i+1}`, url: fn(upstreamUrl), headers: {} }));
     }
 
-    // Move last working transport to front (except always prefer worker if configured)
+    // Move last working transport for THIS provider to front (always prefer worker if configured)
     if (!customProxy) {
-      const idx = transports.findIndex(t => t.name === activeTransport);
+      const pref = activeTransport[providerName] || "direct";
+      const idx = transports.findIndex(t => t.name === pref);
       if (idx > 0) transports.unshift(transports.splice(idx, 1)[0]);
     }
 
     for (const tr of transports) {
-      const r = await fetchJsonWithTimeout(tr.url, tr.headers, 8000);
-      if (r.rateLimited) return r;
+      if (signal && signal.aborted) return { aborted: true };
+      const r = await fetchJsonWithTimeout(tr.url, tr.headers, 8000, signal);
+      if (r.aborted || r.rateLimited) return r;
       if (r.ok && r.data && typeof r.data === "object") {
-        activeTransport = tr.name;
+        activeTransport[providerName] = tr.name;
         return { ok: true, data: r.data, transport: tr.name };
+      }
+      // Do not retry/amplify 4xx responses (400/401/403/404) across other transports
+      if (typeof r.status === "number" && r.status >= 400 && r.status < 500) {
+        return { ok: false, status: r.status, workerErr: tr.name === "worker" };
       }
     }
     return { ok: false, blocked: true };
@@ -766,44 +971,71 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     for (const p of providers) {
       for (const c of csList) queries.push({ provider: p.name, url: p.cs(c) });
       if (target.reg) queries.push({ provider: p.name, url: p.reg(target.reg) });
-      if (target.hex) queries.push({ provider: p.name, url: p.hex(target.hex.toLowerCase()) });
+      if (target.hex) queries.push({ provider: p.name, url: p.hex(target.hex) });
     }
     return queries;
   }
 
-  async function pollOnce() {
-    if (polling) return;
+  function getActiveProviders(queries) {
+    return [...new Set(queries.map(q => q.provider))];
+  }
+
+  async function pollOnce(force = false) {
+    if (activeCtrl && !force) return;
+    cancelActivePoll();
+    const myEpoch = pollEpoch;
     const queries = buildQueries();
     if (!queries.length) {
+      $("btnRefresh").disabled = false;
       setBadge("b-wait", "ENTER FLIGHT");
       return;
     }
-    const now = Date.now();
-    if (now < cooldownUntil) {
-      const rem = Math.ceil((cooldownUntil - now) / 1000);
-      setBadge("b-err", `RATE LIMIT (${rem}s)`);
+
+    const providers = getActiveProviders(queries);
+    const now0 = Date.now();
+    if (providers.every(p => now0 < (cooldownUntil[p] || 0))) {
+      const minCd = Math.min(...providers.map(p => cooldownUntil[p]));
+      const rem = Math.max(1, Math.ceil((minCd - now0) / 1000));
+      setBadge("b-err", `429 COOLDOWN (${rem}s)`);
+      $("btnRefresh").disabled = false;
+      scheduleNextPoll();
       return;
     }
 
-    polling = true;
+    const ctrl = new AbortController();
+    activeCtrl = ctrl;
     $("btnRefresh").disabled = true;
     let sawBlocked = true;
+    let sawWorker403 = false;
+    let sentCount = 0;
 
     try {
       for (let i = 0; i < queries.length; i++) {
-        if (i > 0) await sleep(SEQ_DELAY_MS);
+        if (myEpoch !== pollEpoch || ctrl.signal.aborted) return;
         const q = queries[i];
-        const res = await fetchUpstream(q.url);
+        if (Date.now() < (cooldownUntil[q.provider] || 0)) continue;
+        if (sentCount > 0) {
+          await sleep(SEQ_DELAY_MS, ctrl.signal);
+          if (myEpoch !== pollEpoch || ctrl.signal.aborted) return;
+        }
+        sentCount++;
+        const res = await fetchUpstream(q.provider, q.url, ctrl.signal);
+        if (myEpoch !== pollEpoch || ctrl.signal.aborted || res.aborted) return;
         if (res.rateLimited) {
-          cooldownUntil = Date.now() + res.waitSec * 1000;
-          setBadge("b-err", `429 COOLDOWN (${res.waitSec}s)`);
-          toast(`Rate limited by ${q.provider}. Pausing ${res.waitSec}s.`);
-          return;
+          cooldownUntil[q.provider] = Date.now() + res.waitSec * 1000;
+          sawBlocked = false;
+          toast(`Rate limited by ${q.provider}. Pausing it for ${res.waitSec}s.`);
+          continue; // Try the other provider instead of locking out everything
+        }
+        if (typeof res.status === "number" && res.status >= 400 && res.status < 500) {
+          sawBlocked = false;
+          if (res.workerErr && res.status === 403) sawWorker403 = true;
+          continue;
         }
         if (res.ok) {
           sawBlocked = false;
           const list = Array.isArray(res.data.ac) ? res.data.ac : (Array.isArray(res.data.aircraft) ? res.data.aircraft : []);
-          const ac = list.find(a => typeof a.lat === "number" && typeof a.lon === "number");
+          const ac = list.find(isValidAc);
           if (ac) {
             const seenSec = typeof ac.seen_pos === "number" ? ac.seen_pos : (typeof ac.seen === "number" ? ac.seen : 0);
             const snapSig = `${ac.hex}|${ac.lat}|${ac.lon}|${ac.alt_baro}|${ac.gs}|${ac.track}|${ac.seen_pos}|${ac.seen}`;
@@ -818,10 +1050,10 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
             ac._source = q.provider;
             ac._transport = res.transport;
             lastAc = ac;
+            saveLastAc(ac);
 
             const ageSec = Math.max(0, Math.round((Date.now() - ac._ts) / 1000));
-            const staleLimit = Math.max(90, cfg.interval * 2);
-            const isStale = ageSec >= staleLimit;
+            const isStale = ageSec >= getStaleLimitSec();
 
             const key = makeTrailKey(ac.flight || target.cs, ac.hex || target.hex);
             loadTrail(key);
@@ -840,14 +1072,23 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
         }
       }
 
+      if (myEpoch !== pollEpoch || ctrl.signal.aborted) return;
+
       // No aircraft returned
-      if (sawBlocked) {
+      const now1 = Date.now();
+      if (providers.every(p => now1 < (cooldownUntil[p] || 0))) {
+        const minCd = Math.min(...providers.map(p => cooldownUntil[p]));
+        setBadge("b-err", `429 COOLDOWN (${Math.max(1, Math.ceil((minCd - now1) / 1000))}s)`);
+      } else if (sawWorker403) {
+        setBadge("b-err", "WORKER 403");
+        toast("Worker returned 403. Check ALLOWED_ORIGIN and URL in Cloudflare.");
+      } else if (sawBlocked && sentCount > 0) {
         setBadge("b-err", "CORS / RELAY ERR");
       } else if (lastAc) {
         if (isLikelyLanded(lastAc)) {
           setBadge("b-land", "LIKELY LANDED");
         } else {
-          const mins = Math.max(1, Math.round((Date.now() - lastAc._ts) / 60000));
+          const mins = Math.max(1, Math.round((now1 - lastAc._ts) / 60000));
           setBadge("b-last", `LAST SEEN ${mins}m AGO`);
         }
         renderTelemetry(false);
@@ -856,18 +1097,24 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
         renderTelemetry(false);
       }
     } finally {
-      polling = false;
-      $("btnRefresh").disabled = false;
-      scheduleNextPoll();
+      if (myEpoch === pollEpoch) {
+        activeCtrl = null;
+        $("btnRefresh").disabled = false;
+        scheduleNextPoll();
+      }
     }
   }
 
   function scheduleNextPoll() {
     clearTimeout(pollTimer);
-    if (document.hidden || !buildQueries().length) return;
-    const ms = Math.max(cfg.interval * 1000, cooldownUntil - Date.now() + 500);
+    const queries = buildQueries();
+    if (document.hidden || !queries.length) return;
+    const providers = getActiveProviders(queries);
+    const now = Date.now();
+    const minCd = Math.min(...providers.map(p => cooldownUntil[p] || 0));
+    const ms = Math.max(cfg.interval * 1000, minCd - now + 500);
     $("kPollInfo").textContent = `Auto-poll: ${cfg.interval}s`;
-    pollTimer = setTimeout(pollOnce, ms);
+    pollTimer = setTimeout(() => pollOnce(false), ms);
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -880,50 +1127,84 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     }
   });
 
-  // Recent watchlist
+  // Recent watchlist (safe DOM rendering + sanitized fields)
+  function readRecent() {
+    const raw = safeGetJson(LS_REC, []);
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(r => r && typeof r === "object")
+      .map(r => ({
+        cs: cleanCs(r.cs),
+        reg: cleanReg(r.reg),
+        hex: cleanHex(r.hex),
+        from: cleanAptRaw(r.from),
+        to: cleanAptRaw(r.to)
+      }))
+      .filter(r => r.cs || r.reg || r.hex)
+      .slice(0, 5);
+  }
+
   function saveRecent() {
     const label = target.cs || target.reg || target.hex;
     if (!label) return;
-    let rec = JSON.parse(localStorage.getItem(LS_REC) || "[]");
+    let rec = readRecent();
     const item = { cs: target.cs, reg: target.reg, hex: target.hex, from: target.fromRaw, to: target.toRaw };
     rec = rec.filter(r => !(r.cs === item.cs && r.reg === item.reg && r.hex === item.hex));
     rec.unshift(item);
     rec = rec.slice(0, 5);
-    localStorage.setItem(LS_REC, JSON.stringify(rec));
+    safeSetJson(LS_REC, rec);
     renderRecent();
   }
 
   function renderRecent() {
-    const rec = JSON.parse(localStorage.getItem(LS_REC) || "[]");
-    $("recentChips").innerHTML = rec.map((r, i) => {
+    const rec = readRecent();
+    const box = $("recentChips");
+    box.textContent = "";
+    rec.forEach(r => {
+      const btn = document.createElement("button");
+      btn.className = "chip";
+      btn.type = "button";
       const id = r.cs || r.reg || r.hex;
       const rt = (r.from && r.to) ? ` · ${r.from}→${r.to}` : "";
-      return `<button class="chip" data-idx="${i}">${id}${rt}</button>`;
-    }).join("");
-    $("recentChips").querySelectorAll(".chip").forEach(btn => {
-      btn.onclick = () => {
-        const r = rec[parseInt(btn.dataset.idx, 10)];
+      btn.textContent = `${id}${rt}`;
+      btn.addEventListener("click", () => {
         $("inCs").value = r.cs || "";
         $("inReg").value = r.reg || "";
         $("inHex").value = r.hex || "";
         $("inFrom").value = r.from || "";
         $("inTo").value = r.to || "";
         startTracking();
-      };
+      });
+      box.appendChild(btn);
     });
   }
 
-  // Start tracking
+  // Start tracking (aborts any in-flight poll and restores persisted lastAc/trail if recent)
   function startTracking() {
-    clearTimeout(pollTimer);
+    cancelActivePoll();
+    const rawHex = $("inHex").value.trim();
+    const hexVal = cleanHex(rawHex);
+    if (rawHex && !/^[0-9a-f]{1,6}$/i.test(rawHex)) {
+      toast("ICAO24 hex expects 1–6 hex characters");
+    }
+    const csVal = cleanCs($("inCs").value);
+    const regVal = cleanReg($("inReg").value);
+    const fromRaw = cleanAptRaw($("inFrom").value);
+    const toRaw = cleanAptRaw($("inTo").value);
+    $("inCs").value = csVal;
+    $("inReg").value = regVal;
+    $("inHex").value = hexVal;
+    $("inFrom").value = fromRaw;
+    $("inTo").value = toRaw;
+
     target = {
-      cs: $("inCs").value.trim().toUpperCase(),
-      reg: $("inReg").value.trim().toUpperCase(),
-      hex: $("inHex").value.trim().toLowerCase(),
-      fromRaw: $("inFrom").value.trim().toUpperCase(),
-      toRaw: $("inTo").value.trim().toUpperCase(),
-      from: parseAirport($("inFrom").value),
-      to: parseAirport($("inTo").value)
+      cs: csVal,
+      reg: regVal,
+      hex: hexVal,
+      fromRaw,
+      toRaw,
+      from: parseAirport(fromRaw),
+      to: parseAirport(toRaw)
     };
     updateIataHint();
     lastAc = null;
@@ -933,15 +1214,31 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     if (planeMarker) { map.removeLayer(planeMarker); planeMarker = null; }
     trailLayer.clearLayers();
     renderRoute();
-    renderTelemetry(false);
     updateClocks();
 
     if (target.cs || target.reg || target.hex) {
       saveRecent();
-      setBadge("b-wait", "POLLING…");
-      pollOnce();
+      const restored = restoreLastAc();
+      if (restored) {
+        lastAc = restored;
+        loadTrail(makeTrailKey(restored.flight || target.cs, restored.hex || target.hex));
+        renderTrail();
+        if (isLikelyLanded(restored)) {
+          setBadge("b-land", "LIKELY LANDED");
+        } else {
+          const mins = Math.max(1, Math.round((Date.now() - restored._ts) / 60000));
+          setBadge("b-last", `LAST SEEN ${mins}m AGO`);
+        }
+        renderTelemetry(false);
+      } else {
+        setBadge("b-wait", "POLLING…");
+        renderTelemetry(false);
+      }
+      pollOnce(true);
     } else {
+      $("btnRefresh").disabled = false;
       setBadge("b-wait", "IDLE");
+      renderTelemetry(false);
     }
   }
 
@@ -956,7 +1253,7 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     if (!lastAc || document.hidden) return;
     const ageSec = Math.max(0, Math.round((Date.now() - lastAc._ts) / 1000));
     $("mSeen").textContent = ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m ${String(ageSec % 60).padStart(2, "0")}s ago`;
-    const staleLimit = Math.max(90, cfg.interval * 2);
+    const staleLimit = getStaleLimitSec();
     if (ageSec >= staleLimit && $("statusBadge").classList.contains("b-live")) {
       if (isLikelyLanded(lastAc)) setBadge("b-land", "LIKELY LANDED");
       else setBadge("b-last", `STALE · ${Math.max(1, Math.round(ageSec / 60))}m AGO`);
@@ -966,21 +1263,29 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
 
   // Events
   $("btnTrack").onclick = startTracking;
-  $("btnRefresh").onclick = () => { clearTimeout(pollTimer); pollOnce(); };
+  $("btnRefresh").onclick = () => { pollOnce(true); };
   $("btnCenter").onclick = () => {
-    if (lastAc) map.setView([lastAc.lat, lastAc.lon], Math.max(map.getZoom(), 5));
-    else if (target.from && target.to) map.fitBounds([[target.from.lat, target.from.lon], [target.to.lat, target.to.lon]], { padding:[40,40] });
+    if (lastAc) {
+      map.setView([lastAc.lat, lastAc.lon], Math.max(map.getZoom(), 5));
+    } else if (target.from && target.to) {
+      let lon1 = target.from.lon, lon2 = target.to.lon;
+      if (Math.abs(lon2 - lon1) > 180) {
+        if (lon1 < 0) lon1 += 360;
+        if (lon2 < 0) lon2 += 360;
+      }
+      map.fitBounds([[target.from.lat, lon1], [target.to.lat, lon2]], { padding:[40,40] });
+    }
   };
   $("btnUnits").onclick = () => {
     cfg.units = cfg.units === "av" ? "metric" : "av";
-    localStorage.setItem(LS_CFG, JSON.stringify(cfg));
+    safeSetJson(LS_CFG, cfg);
     $("btnUnits").textContent = cfg.units === "av" ? "ft / kt" : "m / km/h";
     renderRoute();
-    renderTelemetry(!!lastAc && (Date.now() - lastAc._ts) < cfg.interval * 2000);
+    renderTelemetry(!!lastAc && (Date.now() - lastAc._ts) < getStaleLimitSec() * 1000 && $("statusBadge").classList.contains("b-live"));
   };
   $("btnTheme").onclick = () => {
     cfg.theme = cfg.theme === "dark" ? "light" : "dark";
-    localStorage.setItem(LS_CFG, JSON.stringify(cfg));
+    safeSetJson(LS_CFG, cfg);
     applyTheme();
   };
   $("btnShare").onclick = () => {
@@ -1022,7 +1327,7 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     cfg.interval = parseInt($("sInterval").value, 10) || 30;
     cfg.provider = $("sProvider").value;
     cfg.useRelays = $("sUseRelays").checked;
-    localStorage.setItem(LS_CFG, JSON.stringify(cfg));
+    safeSetJson(LS_CFG, cfg);
     $("modalBg").classList.remove("open");
     toast("Settings saved");
     scheduleNextPoll();
@@ -1033,7 +1338,7 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
 
   // Init
   async function init() {
-    pruneOldTrails();
+    pruneOldStorage();
     $("btnUnits").textContent = cfg.units === "av" ? "ft / kt" : "m / km/h";
     applyTheme();
     renderRecent();
