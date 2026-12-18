@@ -448,6 +448,7 @@ export default {
   const cooldownUntil = { "adsb.fi": 0, "adsb.lol": 0 };
   const activeTransport = { "adsb.fi": "direct", "adsb.lol": "direct" };
   let hasCenteredOnce = false;
+  let lastWorkerWarnTs = 0;
 
   // Map setup
   const map = L.map("map", { zoomControl:true, worldCopyJump:true, minZoom:2, maxBounds:[[-85,-360],[85,360]] }).setView([25, 130], 3);
@@ -460,7 +461,8 @@ export default {
 
   const routeLayer = L.layerGroup().addTo(map);
   const trailLayer = L.layerGroup().addTo(map);
-  let planeMarker = null;
+  const planeLayer = L.layerGroup().addTo(map);
+  let planeMarkers = [];
 
   function applyTheme() {
     document.documentElement.setAttribute("data-theme", cfg.theme);
@@ -834,10 +836,15 @@ export default {
     }
 
     const markerColor = isLive ? "#22c55e" : (isLikelyLanded(ac) ? "#a78bfa" : "#f59e0b");
-    if (!planeMarker) {
-      planeMarker = L.marker([ac.lat, ac.lon], { icon: makePlaneIcon(ac.track, markerColor), zIndexOffset: 500 }).addTo(map);
+    if (planeMarkers.length !== WORLD_OFFSETS.length) {
+      planeLayer.clearLayers();
+      planeMarkers = WORLD_OFFSETS.map(off =>
+        L.marker([ac.lat, ac.lon + off], { icon: makePlaneIcon(ac.track, markerColor), zIndexOffset: 500 }).addTo(planeLayer)
+      );
     } else {
-      planeMarker.setLatLng([ac.lat, ac.lon]).setIcon(makePlaneIcon(ac.track, markerColor));
+      planeMarkers.forEach((m, i) => {
+        m.setLatLng([ac.lat, ac.lon + WORLD_OFFSETS[i]]).setIcon(makePlaneIcon(ac.track, markerColor));
+      });
     }
     if (!hasCenteredOnce) {
       map.setView([ac.lat, ac.lon], 5);
@@ -877,16 +884,29 @@ export default {
     }
   }
 
-  function getNormalizedProxy() {
-    const raw = String(cfg.proxy || "").trim().replace(/\/+$/, "");
+  function getNormalizedProxy(input = cfg.proxy) {
+    let raw = String(input || "").trim().replace(/\/+$/, "");
     if (!raw) return "";
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+      raw = (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(raw) ? "http://" : "https://") + raw;
+    }
     try {
       const u = new URL(raw);
-      if (u.protocol === "https:" || (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1"))) {
+      const isLocal = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+      const validHost = isLocal || (u.hostname.includes(".") && !u.hostname.startsWith(".") && !u.hostname.endsWith("."));
+      if (validHost && (u.protocol === "https:" || (u.protocol === "http:" && isLocal))) {
         return u.origin + u.pathname.replace(/\/+$/, "");
       }
     } catch {}
     return "";
+  }
+
+  function warnWorkerOnce(msg) {
+    const now = Date.now();
+    if (now - lastWorkerWarnTs > 120000) {
+      lastWorkerWarnTs = now;
+      toast(msg);
+    }
   }
 
   async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = 8000, parentSignal = null) {
@@ -939,20 +959,24 @@ export default {
       if (idx > 0) transports.unshift(transports.splice(idx, 1)[0]);
     }
 
+    let workerFailReason = "";
     for (const tr of transports) {
       if (signal && signal.aborted) return { aborted: true };
       const r = await fetchJsonWithTimeout(tr.url, tr.headers, 8000, signal);
       if (r.aborted || r.rateLimited) return r;
       if (r.ok && r.data && typeof r.data === "object") {
         activeTransport[providerName] = tr.name;
-        return { ok: true, data: r.data, transport: tr.name };
+        return { ok: true, data: r.data, transport: tr.name, workerFailReason };
       }
       // Do not retry/amplify 4xx responses (400/401/403/404) across other transports
       if (typeof r.status === "number" && r.status >= 400 && r.status < 500) {
         return { ok: false, status: r.status, workerErr: tr.name === "worker" };
       }
+      if (tr.name === "worker") {
+        workerFailReason = r.networkErr ? "cors_or_net" : `http_${r.status || "err"}`;
+      }
     }
-    return { ok: false, blocked: true };
+    return { ok: false, blocked: true, workerFailReason };
   }
 
   function buildQueries() {
@@ -1007,6 +1031,7 @@ export default {
     $("btnRefresh").disabled = true;
     let sawBlocked = true;
     let sawWorker403 = false;
+    let sawWorkerFail = false;
     let sentCount = 0;
 
     try {
@@ -1021,6 +1046,7 @@ export default {
         sentCount++;
         const res = await fetchUpstream(q.provider, q.url, ctrl.signal);
         if (myEpoch !== pollEpoch || ctrl.signal.aborted || res.aborted) return;
+        if (res.workerFailReason) sawWorkerFail = true;
         if (res.rateLimited) {
           cooldownUntil[q.provider] = Date.now() + res.waitSec * 1000;
           sawBlocked = false;
@@ -1060,9 +1086,12 @@ export default {
             if (!isSameSnap) appendTrailPoint(ac.lat, ac.lon, ac._ts);
             renderTrail();
 
+            if (sawWorkerFail && res.transport !== "worker") {
+              warnWorkerOnce("Worker failed (check URL / ALLOWED_ORIGIN) — using fallback");
+            }
             if (isStale) {
               if (isLikelyLanded(ac)) setBadge("b-land", "LIKELY LANDED");
-              else setBadge("b-last", `STALE · ${Math.max(1, Math.round(ageSec / 60))}m AGO`);
+              else setBadge("b-last", `STALE · ${Math.max(1, Math.floor(ageSec / 60))}m AGO`);
             } else {
               setBadge("b-live", ac.alt_baro === "ground" ? `ON GROUND · ${q.provider}` : `LIVE · ${q.provider}`);
             }
@@ -1081,18 +1110,25 @@ export default {
         setBadge("b-err", `429 COOLDOWN (${Math.max(1, Math.ceil((minCd - now1) / 1000))}s)`);
       } else if (sawWorker403) {
         setBadge("b-err", "WORKER 403");
-        toast("Worker returned 403. Check ALLOWED_ORIGIN and URL in Cloudflare.");
+        warnWorkerOnce("Worker returned 403 — check ALLOWED_ORIGIN and URL in Cloudflare.");
       } else if (sawBlocked && sentCount > 0) {
-        setBadge("b-err", "CORS / RELAY ERR");
+        if (sawWorkerFail) {
+          setBadge("b-err", "WORKER ERR");
+          warnWorkerOnce("Worker unreachable or blocked by CORS — check URL & ALLOWED_ORIGIN.");
+        } else {
+          setBadge("b-err", "CORS / RELAY ERR");
+        }
       } else if (lastAc) {
+        if (sawWorkerFail) warnWorkerOnce("Worker failed (check URL / ALLOWED_ORIGIN) — using fallback");
         if (isLikelyLanded(lastAc)) {
           setBadge("b-land", "LIKELY LANDED");
         } else {
-          const mins = Math.max(1, Math.round((now1 - lastAc._ts) / 60000));
+          const mins = Math.max(1, Math.floor((now1 - lastAc._ts) / 60000));
           setBadge("b-last", `LAST SEEN ${mins}m AGO`);
         }
         renderTelemetry(false);
       } else {
+        if (sawWorkerFail) warnWorkerOnce("Worker failed (check URL / ALLOWED_ORIGIN) — using fallback");
         setBadge("b-wait", "WAITING FOR SIGNAL");
         renderTelemetry(false);
       }
@@ -1207,11 +1243,13 @@ export default {
       to: parseAirport(toRaw)
     };
     updateIataHint();
+    syncUrlParams();
     lastAc = null;
     trail = [];
     trailKey = "";
     hasCenteredOnce = false;
-    if (planeMarker) { map.removeLayer(planeMarker); planeMarker = null; }
+    planeLayer.clearLayers();
+    planeMarkers = [];
     trailLayer.clearLayers();
     renderRoute();
     updateClocks();
@@ -1226,7 +1264,7 @@ export default {
         if (isLikelyLanded(restored)) {
           setBadge("b-land", "LIKELY LANDED");
         } else {
-          const mins = Math.max(1, Math.round((Date.now() - restored._ts) / 60000));
+          const mins = Math.max(1, Math.floor((Date.now() - restored._ts) / 60000));
           setBadge("b-last", `LAST SEEN ${mins}m AGO`);
         }
         renderTelemetry(false);
@@ -1249,15 +1287,45 @@ export default {
     $("rToTime").textContent = (target.to && target.to.tz) ? fmtTimeTz(now, target.to.tz) : "--:--";
   }
 
+  function buildShareUrl() {
+    const p = new URLSearchParams();
+    if (target.cs) p.set("cs", target.cs);
+    if (target.reg) p.set("reg", target.reg);
+    if (target.hex) p.set("hex", target.hex);
+    if (target.fromRaw) p.set("from", target.fromRaw);
+    if (target.toRaw) p.set("to", target.toRaw);
+    const qs = p.toString();
+    return `${location.origin}${location.pathname}${qs ? "?" + qs : ""}`;
+  }
+
+  function syncUrlParams() {
+    if (location.protocol === "file:" || location.origin === "null") return;
+    try {
+      const next = buildShareUrl();
+      if (next !== location.href) history.replaceState(null, "", next);
+    } catch {}
+  }
+
   function updatePingAge() {
     if (!lastAc || document.hidden) return;
     const ageSec = Math.max(0, Math.round((Date.now() - lastAc._ts) / 1000));
+    const mins = Math.max(1, Math.floor(ageSec / 60));
     $("mSeen").textContent = ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m ${String(ageSec % 60).padStart(2, "0")}s ago`;
     const staleLimit = getStaleLimitSec();
-    if (ageSec >= staleLimit && $("statusBadge").classList.contains("b-live")) {
+    const badge = $("statusBadge");
+    if (ageSec >= staleLimit && badge.classList.contains("b-live")) {
       if (isLikelyLanded(lastAc)) setBadge("b-land", "LIKELY LANDED");
-      else setBadge("b-last", `STALE · ${Math.max(1, Math.round(ageSec / 60))}m AGO`);
+      else setBadge("b-last", `STALE · ${mins}m AGO`);
       renderTelemetry(false);
+    } else if (badge.classList.contains("b-last")) {
+      const cur = $("statusText").textContent;
+      if (cur.startsWith("STALE · ")) {
+        const next = `STALE · ${mins}m AGO`;
+        if (cur !== next) $("statusText").textContent = next;
+      } else if (cur.startsWith("LAST SEEN ")) {
+        const next = `LAST SEEN ${mins}m AGO`;
+        if (cur !== next) $("statusText").textContent = next;
+      }
     }
   }
 
@@ -1266,7 +1334,15 @@ export default {
   $("btnRefresh").onclick = () => { pollOnce(true); };
   $("btnCenter").onclick = () => {
     if (lastAc) {
-      map.setView([lastAc.lat, lastAc.lon], Math.max(map.getZoom(), 5));
+      const curLng = map.getCenter().lng;
+      let bestLon = lastAc.lon;
+      for (const off of WORLD_OFFSETS) {
+        const cand = lastAc.lon + off;
+        if (cand >= -360 && cand <= 360 && Math.abs(cand - curLng) < Math.abs(bestLon - curLng)) {
+          bestLon = cand;
+        }
+      }
+      map.setView([lastAc.lat, bestLon], Math.max(map.getZoom(), 5));
     } else if (target.from && target.to) {
       let lon1 = target.from.lon, lon2 = target.to.lon;
       if (Math.abs(lon2 - lon1) > 180) {
@@ -1289,13 +1365,7 @@ export default {
     applyTheme();
   };
   $("btnShare").onclick = () => {
-    const p = new URLSearchParams();
-    if (target.cs) p.set("cs", target.cs);
-    if (target.reg) p.set("reg", target.reg);
-    if (target.hex) p.set("hex", target.hex);
-    if (target.fromRaw) p.set("from", target.fromRaw);
-    if (target.toRaw) p.set("to", target.toRaw);
-    const url = `${location.origin}${location.pathname}${p.toString() ? "?" + p.toString() : ""}`;
+    const url = buildShareUrl();
     navigator.clipboard?.writeText(url).then(() => toast("Shareable link copied!")).catch(() => prompt("Copy link:", url));
   };
   $("btnClearTrail").onclick = () => {
@@ -1322,14 +1392,22 @@ export default {
   $("btnCloseModal").onclick = () => $("modalBg").classList.remove("open");
   $("modalBg").onclick = e => { if (e.target === $("modalBg")) $("modalBg").classList.remove("open"); };
   $("btnSaveSettings").onclick = () => {
-    cfg.proxy = $("sProxy").value.trim();
+    const rawProxy = $("sProxy").value.trim();
+    const normProxy = getNormalizedProxy(rawProxy);
+    if (rawProxy && !normProxy) {
+      toast("Invalid Worker URL — use https://your-worker.workers.dev");
+      return;
+    }
+    cfg.proxy = normProxy;
+    $("sProxy").value = normProxy;
     cfg.key = $("sKey").value.trim();
     cfg.interval = parseInt($("sInterval").value, 10) || 30;
     cfg.provider = $("sProvider").value;
     cfg.useRelays = $("sUseRelays").checked;
+    lastWorkerWarnTs = 0;
     safeSetJson(LS_CFG, cfg);
     $("modalBg").classList.remove("open");
-    toast("Settings saved");
+    toast(normProxy ? "Settings saved (Worker enabled)" : "Settings saved");
     scheduleNextPoll();
   };
   $("btnCopyWorker").onclick = () => {
