@@ -643,8 +643,7 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     $("mPos").textContent = `${ac.lat.toFixed(3)}, ${ac.lon.toFixed(3)}`;
     $("kSource").textContent = `${ac._source} (${ac._transport})`;
 
-    const ageSec = Math.max(0, Math.round((Date.now() - ac._ts) / 1000));
-    $("mSeen").textContent = ageSec < 60 ? `${ageSec}s ago` : `${Math.round(ageSec / 60)}m ago`;
+    updatePingAge();
 
     $("kAlt").textContent = fmtAlt(ac.alt_baro);
     $("kVrate").textContent = ac.alt_baro === "ground" ? "Taxiing / Parked" : (typeof ac.baro_rate === "number" ? `${ac.baro_rate > 0 ? "+" : ""}${ac.baro_rate} fpm` : "—");
@@ -703,7 +702,7 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetch(url, { headers, signal: ctrl.signal });
+      const res = await fetch(url, { headers, signal: ctrl.signal, cache: "no-store" });
       clearTimeout(t);
       if (res.status === 429) {
         const ra = parseInt(res.headers.get("Retry-After") || "60", 10);
@@ -806,16 +805,36 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
           const list = Array.isArray(res.data.ac) ? res.data.ac : (Array.isArray(res.data.aircraft) ? res.data.aircraft : []);
           const ac = list.find(a => typeof a.lat === "number" && typeof a.lon === "number");
           if (ac) {
-            ac._ts = Date.now();
+            const seenSec = typeof ac.seen_pos === "number" ? ac.seen_pos : (typeof ac.seen === "number" ? ac.seen : 0);
+            const snapSig = `${ac.hex}|${ac.lat}|${ac.lon}|${ac.alt_baro}|${ac.gs}|${ac.track}|${ac.seen_pos}|${ac.seen}`;
+            const isSameSnap = !!(lastAc && lastAc._sig === snapSig);
+            const isSamePos = !!(lastAc && lastAc.hex === ac.hex && lastAc.lat === ac.lat && lastAc.lon === ac.lon && ac.alt_baro !== "ground");
+            let pingTs = Date.now() - Math.max(0, seenSec) * 1000;
+            if (isSameSnap || (isSamePos && seenSec >= 60)) {
+              pingTs = Math.min(lastAc._ts, pingTs);
+            }
+            ac._ts = pingTs;
+            ac._sig = snapSig;
             ac._source = q.provider;
             ac._transport = res.transport;
             lastAc = ac;
+
+            const ageSec = Math.max(0, Math.round((Date.now() - ac._ts) / 1000));
+            const staleLimit = Math.max(90, cfg.interval * 2);
+            const isStale = ageSec >= staleLimit;
+
             const key = makeTrailKey(ac.flight || target.cs, ac.hex || target.hex);
             loadTrail(key);
-            appendTrailPoint(ac.lat, ac.lon, ac._ts);
+            if (!isSameSnap) appendTrailPoint(ac.lat, ac.lon, ac._ts);
             renderTrail();
-            setBadge("b-live", ac.alt_baro === "ground" ? `ON GROUND · ${q.provider}` : `LIVE · ${q.provider}`);
-            renderTelemetry(true);
+
+            if (isStale) {
+              if (isLikelyLanded(ac)) setBadge("b-land", "LIKELY LANDED");
+              else setBadge("b-last", `STALE · ${Math.max(1, Math.round(ageSec / 60))}m AGO`);
+            } else {
+              setBadge("b-live", ac.alt_baro === "ground" ? `ON GROUND · ${q.provider}` : `LIVE · ${q.provider}`);
+            }
+            renderTelemetry(!isStale);
             return;
           }
         }
@@ -933,6 +952,18 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     $("rToTime").textContent = (target.to && target.to.tz) ? fmtTimeTz(now, target.to.tz) : "--:--";
   }
 
+  function updatePingAge() {
+    if (!lastAc || document.hidden) return;
+    const ageSec = Math.max(0, Math.round((Date.now() - lastAc._ts) / 1000));
+    $("mSeen").textContent = ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m ${String(ageSec % 60).padStart(2, "0")}s ago`;
+    const staleLimit = Math.max(90, cfg.interval * 2);
+    if (ageSec >= staleLimit && $("statusBadge").classList.contains("b-live")) {
+      if (isLikelyLanded(lastAc)) setBadge("b-land", "LIKELY LANDED");
+      else setBadge("b-last", `STALE · ${Math.max(1, Math.round(ageSec / 60))}m AGO`);
+      renderTelemetry(false);
+    }
+  }
+
   // Events
   $("btnTrack").onclick = startTracking;
   $("btnRefresh").onclick = () => { clearTimeout(pollTimer); pollOnce(); };
@@ -1007,6 +1038,7 @@ pre{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddin
     applyTheme();
     renderRecent();
     setInterval(updateClocks, 15000);
+    setInterval(updatePingAge, 1000);
     updateClocks();
 
     try {
